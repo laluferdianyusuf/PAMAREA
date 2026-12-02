@@ -2,15 +2,17 @@ import { BadRequestException, Injectable, Logger } from '@nestjs/common';
 import ExcelJS from 'exceljs';
 import { readFile } from 'fs/promises';
 import JSZip from 'jszip';
-import { extname, resolve, sep } from 'path';
+import { resolve, sep } from 'path';
 import sharp from 'sharp';
 import { PrismaService } from '../prisma/prisma.service.js';
 import { ExportPatrolHistoryDto } from './dto/export-patrol-history.dto.js';
 
 type PhotoResult = {
-  base64: string;
-  extension: 'jpeg' | 'png';
+  buffer: Buffer;
+  extension: 'jpeg';
 };
+
+type PhotoCache = Map<string, Promise<PhotoResult | null>>;
 
 type PhotoTask = {
   rowIndex: number;
@@ -22,6 +24,12 @@ type PhotoTask = {
 @Injectable()
 export class PatrolHistoryExportService {
   private readonly logger = new Logger(PatrolHistoryExportService.name);
+
+  private readonly photoConcurrency = 4;
+  private readonly photoFetchTimeoutMs = 15000;
+  private readonly thumbnailWidth = 220;
+  private readonly thumbnailHeight = 130;
+  private readonly thumbnailQuality = 70;
 
   private readonly colors = {
     navy: 'FF17365D',
@@ -42,13 +50,11 @@ export class PatrolHistoryExportService {
     lightGray: 'FFF1F5F9',
   };
 
-  private readonly photoCache = new Map<string, Promise<PhotoResult | null>>();
-
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(private readonly prisma: PrismaService) {
+    sharp.cache(false);
+  }
 
   async export(dto: ExportPatrolHistoryDto): Promise<Buffer> {
-    this.photoCache.clear();
-
     const startDate = this.parseWitaDate(dto.startDate, false);
     const endDateExclusive = this.parseWitaDate(dto.endDate, true);
 
@@ -228,58 +234,59 @@ export class PatrolHistoryExportService {
 
     const subtitle = `PAMAREA | ${siteName} | Diekspor ${exportedAt}`;
 
+    const zip = new JSZip();
+
     const historyWorkbook = this.createWorkbook(
       'Riwayat Patroli',
       'Laporan pelaksanaan patroli',
+    );
+    const historySheet = historyWorkbook.addWorksheet('Riwayat Patroli');
+    this.buildHistorySheet(historySheet, patrols, subtitle);
+
+    zip.file(
+      `01-Riwayat-Patroli-${timestamp}.xlsx`,
+      Buffer.from(await historyWorkbook.xlsx.writeBuffer()),
     );
 
     const answerWorkbook = this.createWorkbook(
       'Jawaban Patroli',
       'Laporan jawaban pertanyaan patroli beserta dokumentasi',
     );
-
-    const findingWorkbook = this.createWorkbook(
-      'Temuan Patroli',
-      'Laporan temuan patroli beserta dokumentasi',
-    );
-
-    const historySheet = historyWorkbook.addWorksheet('Riwayat Patroli');
     const answerSheet = answerWorkbook.addWorksheet('Jawaban');
-    const findingSheet = findingWorkbook.addWorksheet('Temuan');
-
-    this.buildHistorySheet(historySheet, patrols, subtitle);
-
     const answerPhotoTasks = this.buildAnswerSheet(
       answerSheet,
       patrols,
       subtitle,
     );
 
+    const answerCache: PhotoCache = new Map();
+    await this.embedPhotos(answerWorkbook, answerPhotoTasks, answerCache);
+    answerCache.clear();
+
+    zip.file(
+      `02-Jawaban-Patroli-${timestamp}.xlsx`,
+      Buffer.from(await answerWorkbook.xlsx.writeBuffer()),
+    );
+
+    const findingWorkbook = this.createWorkbook(
+      'Temuan Patroli',
+      'Laporan temuan patroli beserta dokumentasi',
+    );
+    const findingSheet = findingWorkbook.addWorksheet('Temuan');
     const findingPhotoTasks = this.buildFindingSheet(
       findingSheet,
       patrols,
       subtitle,
     );
 
-    await this.embedPhotos(answerWorkbook, answerPhotoTasks);
-    await this.embedPhotos(findingWorkbook, findingPhotoTasks);
-
-    const zip = new JSZip();
-
-    const [historyBuffer, answerBuffer, findingBuffer] = await Promise.all([
-      historyWorkbook.xlsx.writeBuffer(),
-      answerWorkbook.xlsx.writeBuffer(),
-      findingWorkbook.xlsx.writeBuffer(),
-    ]);
+    const findingCache: PhotoCache = new Map();
+    await this.embedPhotos(findingWorkbook, findingPhotoTasks, findingCache);
+    findingCache.clear();
 
     zip.file(
-      `01-Riwayat-Patroli-${timestamp}.xlsx`,
-      Buffer.from(historyBuffer),
+      `03-Temuan-Patroli-${timestamp}.xlsx`,
+      Buffer.from(await findingWorkbook.xlsx.writeBuffer()),
     );
-
-    zip.file(`02-Jawaban-Patroli-${timestamp}.xlsx`, Buffer.from(answerBuffer));
-
-    zip.file(`03-Temuan-Patroli-${timestamp}.xlsx`, Buffer.from(findingBuffer));
 
     const zipBuffer = await zip.generateAsync({
       type: 'nodebuffer',
@@ -365,8 +372,6 @@ export class PatrolHistoryExportService {
   ) {
     const lastColumn = worksheet.columns.length;
 
-    // Header dari worksheet.columns akan berpindah ke baris 4.
-    // Data nantinya dimulai dari baris 5.
     worksheet.spliceRows(1, 0, [], [], []);
 
     worksheet.mergeCells(1, 1, 1, lastColumn);
@@ -674,7 +679,6 @@ export class PatrolHistoryExportService {
       const patrol = patrols[index];
 
       worksheet.getCell(rowNumber, 9).numFmt = 'dd mmm yyyy hh:mm';
-
       worksheet.getCell(rowNumber, 10).numFmt = 'dd mmm yyyy hh:mm';
 
       worksheet.getCell(rowNumber, 13).numFmt = '0.00';
@@ -771,7 +775,6 @@ export class PatrolHistoryExportService {
 
         if (photo?.fileUrl) {
           tasks.push({
-            // Data pertama dimulai dari baris 5.
             rowIndex: index + 5,
             columnIndex: 10 + photoIndex,
             fileUrl: photo.fileUrl,
@@ -853,7 +856,6 @@ export class PatrolHistoryExportService {
 
     worksheet.columns = columns;
 
-    // Jangan menambahkan worksheet.addRow({}) di sini.
     this.styleWorksheet(worksheet, 'LAPORAN TEMUAN PATROLI', subtitle);
 
     const tasks: PhotoTask[] = [];
@@ -885,7 +887,6 @@ export class PatrolHistoryExportService {
 
         if (photo?.fileUrl) {
           tasks.push({
-            // Data pertama dimulai dari baris 5.
             rowIndex: index + 5,
             columnIndex: 16 + photoIndex,
             fileUrl: photo.fileUrl,
@@ -899,14 +900,11 @@ export class PatrolHistoryExportService {
 
     this.styleDataRows(worksheet);
 
-    // Styling menggunakan panjang array findings.
-    // Tidak lagi menggunakan findings[row - 5] dari rowCount.
     for (let index = 0; index < findings.length; index++) {
       const rowNumber = index + 5;
       const finding = findings[index];
 
       worksheet.getCell(rowNumber, 9).numFmt = 'dd mmm yyyy hh:mm';
-
       worksheet.getCell(rowNumber, 15).numFmt = 'dd mmm yyyy hh:mm';
 
       this.styleStatus(worksheet.getCell(rowNumber, 13), finding.status);
@@ -915,53 +913,60 @@ export class PatrolHistoryExportService {
     return tasks;
   }
 
-  // ============================================================
-  // EMBED FOTO KE EXCEL
-  // ============================================================
+  private async embedPhotos(
+    workbook: ExcelJS.Workbook,
+    tasks: PhotoTask[],
+    cache: PhotoCache,
+  ) {
+    await this.mapWithConcurrency(
+      tasks,
+      this.photoConcurrency,
+      async (task) => {
+        try {
+          const photo = await this.readPhoto(task.fileUrl, cache);
 
-  private async embedPhotos(workbook: ExcelJS.Workbook, tasks: PhotoTask[]) {
-    await this.mapWithConcurrency(tasks, 6, async (task) => {
-      try {
-        const photo = await this.readPhoto(task.fileUrl);
+          if (!photo) {
+            return;
+          }
 
-        if (!photo) {
-          return;
+          const imageId = workbook.addImage({
+            buffer: photo.buffer as unknown as ExcelJS.Buffer,
+            extension: photo.extension,
+          });
+
+          task.worksheet.getRow(task.rowIndex).height = 75;
+
+          task.worksheet.addImage(imageId, {
+            tl: {
+              col: task.columnIndex,
+              row: task.rowIndex - 1,
+            },
+            ext: {
+              width: 110,
+              height: 65,
+            },
+            editAs: 'oneCell',
+          });
+        } catch (error) {
+          this.logger.warn(
+            `Gagal menyematkan foto ${task.fileUrl}: ${
+              error instanceof Error ? error.message : String(error)
+            }`,
+          );
         }
-
-        const imageId = workbook.addImage({
-          base64: `data:image/${photo.extension};base64,${photo.base64}`,
-          extension: photo.extension,
-        });
-
-        task.worksheet.getRow(task.rowIndex).height = 75;
-
-        task.worksheet.addImage(imageId, {
-          tl: {
-            col: task.columnIndex,
-            row: task.rowIndex - 1,
-          },
-          ext: {
-            width: 110,
-            height: 65,
-          },
-          editAs: 'oneCell',
-        });
-      } catch (error) {
-        this.logger.warn(
-          `Gagal menyematkan foto ${task.fileUrl}: ${
-            error instanceof Error ? error.message : String(error)
-          }`,
-        );
-      }
-    });
+      },
+    );
   }
 
-  private async readPhoto(fileUrl: string): Promise<PhotoResult | null> {
+  private readPhoto(
+    fileUrl: string,
+    cache: PhotoCache,
+  ): Promise<PhotoResult | null> {
     if (!fileUrl) {
-      return null;
+      return Promise.resolve(null);
     }
 
-    const cached = this.photoCache.get(fileUrl);
+    const cached = cache.get(fileUrl);
 
     if (cached) {
       return cached;
@@ -969,22 +974,24 @@ export class PatrolHistoryExportService {
 
     const promise = this.readPhotoFile(fileUrl);
 
-    this.photoCache.set(fileUrl, promise);
+    cache.set(fileUrl, promise);
 
     return promise;
   }
 
   private async readPhotoFile(fileUrl: string): Promise<PhotoResult | null> {
-    let buffer: Buffer;
+    let source: Buffer;
 
     if (/^https?:\/\//i.test(fileUrl)) {
-      const response = await fetch(fileUrl);
+      const response = await fetch(fileUrl, {
+        signal: AbortSignal.timeout(this.photoFetchTimeoutMs),
+      });
 
       if (!response.ok) {
         throw new Error(`HTTP ${response.status}`);
       }
 
-      buffer = Buffer.from(await response.arrayBuffer());
+      source = Buffer.from(await response.arrayBuffer());
     } else {
       const pathname = fileUrl.split('?')[0];
 
@@ -997,36 +1004,25 @@ export class PatrolHistoryExportService {
         throw new Error('Path foto tidak valid');
       }
 
-      buffer = await readFile(filePath);
+      source = await readFile(filePath);
     }
 
-    const extension = extname(fileUrl.split('?')[0]).toLowerCase();
-
-    if (extension === '.jpg' || extension === '.jpeg') {
-      return {
-        base64: buffer.toString('base64'),
-        extension: 'jpeg',
-      };
-    }
-
-    if (extension === '.png') {
-      return {
-        base64: buffer.toString('base64'),
-        extension: 'png',
-      };
-    }
-
-    const converted = await sharp(buffer).png().toBuffer();
+    const thumbnail = await sharp(source, { failOn: 'none' })
+      .rotate()
+      .resize({
+        width: this.thumbnailWidth,
+        height: this.thumbnailHeight,
+        fit: 'cover',
+      })
+      .flatten({ background: '#ffffff' })
+      .jpeg({ quality: this.thumbnailQuality })
+      .toBuffer();
 
     return {
-      base64: converted.toString('base64'),
-      extension: 'png',
+      buffer: thumbnail,
+      extension: 'jpeg',
     };
   }
-
-  // ============================================================
-  // CONCURRENCY HELPER
-  // ============================================================
 
   private async mapWithConcurrency<T>(
     items: T[],
