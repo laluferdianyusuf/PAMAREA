@@ -1,9 +1,11 @@
 import { BadRequestException, Injectable, Logger } from '@nestjs/common';
 import ExcelJS from 'exceljs';
+import { createWriteStream } from 'fs';
 import { readFile } from 'fs/promises';
 import JSZip from 'jszip';
 import { resolve, sep } from 'path';
 import sharp from 'sharp';
+import { pipeline } from 'stream/promises';
 import { PrismaService } from '../prisma/prisma.service.js';
 import { ExportPatrolHistoryDto } from './dto/export-patrol-history.dto.js';
 
@@ -13,6 +15,19 @@ type PhotoResult = {
 };
 
 type PhotoCache = Map<string, Promise<PhotoResult | null>>;
+
+export type ExportProgress = {
+  stage: string;
+  totalPatrols: number;
+  processedPhotos: number;
+  totalPhotos: number;
+};
+
+export type ExportResult = {
+  patrolCount: number;
+  answerPhotoCount: number;
+  findingPhotoCount: number;
+};
 
 type PhotoTask = {
   rowIndex: number;
@@ -54,7 +69,11 @@ export class PatrolHistoryExportService {
     sharp.cache(false);
   }
 
-  async export(dto: ExportPatrolHistoryDto): Promise<Buffer> {
+  async exportToFile(
+    dto: ExportPatrolHistoryDto,
+    outputPath: string,
+    onProgress?: (progress: ExportProgress) => void,
+  ): Promise<ExportResult> {
     const startDate = this.parseWitaDate(dto.startDate, false);
     const endDateExclusive = this.parseWitaDate(dto.endDate, true);
 
@@ -259,15 +278,6 @@ export class PatrolHistoryExportService {
       subtitle,
     );
 
-    const answerCache: PhotoCache = new Map();
-    await this.embedPhotos(answerWorkbook, answerPhotoTasks, answerCache);
-    answerCache.clear();
-
-    zip.file(
-      `02-Jawaban-Patroli-${timestamp}.xlsx`,
-      Buffer.from(await answerWorkbook.xlsx.writeBuffer()),
-    );
-
     const findingWorkbook = this.createWorkbook(
       'Temuan Patroli',
       'Laporan temuan patroli beserta dokumentasi',
@@ -279,8 +289,51 @@ export class PatrolHistoryExportService {
       subtitle,
     );
 
+    const totalPhotos = answerPhotoTasks.length + findingPhotoTasks.length;
+    let processedPhotos = 0;
+
+    const emit = (stage: string) => {
+      onProgress?.({
+        stage,
+        totalPatrols: patrols.length,
+        processedPhotos,
+        totalPhotos,
+      });
+    };
+
+    const handlePhotoDone = () => {
+      processedPhotos += 1;
+
+      if (processedPhotos % 25 === 0 || processedPhotos === totalPhotos) {
+        emit('Memproses foto');
+      }
+    };
+
+    emit('Memproses foto jawaban');
+
+    const answerCache: PhotoCache = new Map();
+    await this.embedPhotos(
+      answerWorkbook,
+      answerPhotoTasks,
+      answerCache,
+      handlePhotoDone,
+    );
+    answerCache.clear();
+
+    zip.file(
+      `02-Jawaban-Patroli-${timestamp}.xlsx`,
+      Buffer.from(await answerWorkbook.xlsx.writeBuffer()),
+    );
+
+    emit('Memproses foto temuan');
+
     const findingCache: PhotoCache = new Map();
-    await this.embedPhotos(findingWorkbook, findingPhotoTasks, findingCache);
+    await this.embedPhotos(
+      findingWorkbook,
+      findingPhotoTasks,
+      findingCache,
+      handlePhotoDone,
+    );
     findingCache.clear();
 
     zip.file(
@@ -288,16 +341,26 @@ export class PatrolHistoryExportService {
       Buffer.from(await findingWorkbook.xlsx.writeBuffer()),
     );
 
-    const zipBuffer = await zip.generateAsync({
-      type: 'nodebuffer',
-      compression: 'STORE',
-    });
+    emit('Mengemas file ZIP');
+
+    await pipeline(
+      zip.generateNodeStream({
+        type: 'nodebuffer',
+        streamFiles: true,
+        compression: 'STORE',
+      }),
+      createWriteStream(outputPath),
+    );
 
     this.logger.log(
       `Export selesai: ${patrols.length} patroli, ${answerPhotoTasks.length} foto jawaban, ${findingPhotoTasks.length} foto temuan`,
     );
 
-    return zipBuffer;
+    return {
+      patrolCount: patrols.length,
+      answerPhotoCount: answerPhotoTasks.length,
+      findingPhotoCount: findingPhotoTasks.length,
+    };
   }
 
   private parseWitaDate(value: string, exclusiveEnd: boolean): Date {
@@ -917,6 +980,7 @@ export class PatrolHistoryExportService {
     workbook: ExcelJS.Workbook,
     tasks: PhotoTask[],
     cache: PhotoCache,
+    onPhotoDone?: () => void,
   ) {
     await this.mapWithConcurrency(
       tasks,
@@ -953,6 +1017,8 @@ export class PatrolHistoryExportService {
               error instanceof Error ? error.message : String(error)
             }`,
           );
+        } finally {
+          onPhotoDone?.();
         }
       },
     );

@@ -30,6 +30,7 @@ import { SubmitAnswersDto } from './dto/submit-answers.dto.js';
 import { SubmitPhotoDto } from './dto/submit-photo.dto.js';
 import { ValidateLocationDto } from './dto/validate-location.dto.js';
 import { ValidateNfcDto } from './dto/validate-nfc.dto.js';
+import { PatrolHistoryExportJobService } from './patrol-history-export-job.service.js';
 import { PatrolHistoryExportService } from './patrol-history-export.service.js';
 
 @Controller('patrols')
@@ -38,6 +39,7 @@ export class PatrolsController {
   constructor(
     private readonly patrolsService: PatrolsService,
     private readonly patrolHistoryExportService: PatrolHistoryExportService,
+    private readonly patrolHistoryExportJobService: PatrolHistoryExportJobService,
   ) {}
 
   @Get('today')
@@ -156,24 +158,38 @@ export class PatrolsController {
     return this.patrolsService.submitPatrol(patrolId, user.id);
   }
 
+  private getUserId(req: any): string {
+    return String(req.user?.id ?? req.user?.sub ?? 'admin');
+  }
+
   @Post('export-excel')
   @Roles('ADMIN')
-  async exportExcel(@Body() dto: ExportPatrolHistoryDto, @Res() res: Response) {
-    const buffer = await this.patrolHistoryExportService.export(dto);
+  startExport(@Body() dto: ExportPatrolHistoryDto, @Req() req: any) {
+    return this.patrolHistoryExportJobService.start(this.getUserId(req), dto);
+  }
 
-    const dateParts = new Intl.DateTimeFormat('en-CA', {
-      timeZone: 'Asia/Makassar',
-      year: 'numeric',
-      month: '2-digit',
-      day: '2-digit',
-    }).format(new Date());
+  @Get('export-excel/:jobId')
+  @Roles('ADMIN')
+  getExportStatus(@Param('jobId') jobId: string, @Req() req: any) {
+    return this.patrolHistoryExportJobService.getStatus(
+      jobId,
+      this.getUserId(req),
+    );
+  }
 
-    const filename = `Laporan-Patroli-${dateParts}.zip`;
+  @Get('export-excel/:jobId/download')
+  @Roles('ADMIN')
+  downloadExport(
+    @Param('jobId') jobId: string,
+    @Req() req: any,
+    @Res() res: Response,
+  ) {
+    const { filePath, fileName } =
+      this.patrolHistoryExportJobService.getDownload(
+        jobId,
+        this.getUserId(req),
+      );
 
-    res.setHeader('Content-Type', 'application/zip');
-    res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
-    res.setHeader('Content-Length', buffer.length);
-
-    res.end(buffer);
+    res.download(filePath, fileName);
   }
 }
