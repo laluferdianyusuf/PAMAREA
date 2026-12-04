@@ -348,6 +348,58 @@ export class PatrolScheduleAssignmentService {
     });
   }
 
+  // async remove(scheduleId: string, id: string, adminId: string) {
+  //   return this.prisma.$transaction(async (tx) => {
+  //     const assignment = await tx.patrolScheduleAssignment.findFirst({
+  //       where: {
+  //         id,
+  //         scheduleId,
+  //       },
+  //       include: {
+  //         user: {
+  //           select: {
+  //             id: true,
+  //             fullName: true,
+  //             employeeNumber: true,
+  //           },
+  //         },
+  //         schedule: {
+  //           select: {
+  //             id: true,
+  //             name: true,
+  //           },
+  //         },
+  //       },
+  //     });
+
+  //     if (!assignment) {
+  //       throw new NotFoundException('Assignment not found');
+  //     }
+
+  //     const rounds = await tx.patrolRound.count({
+  //       where: {
+  //         assignmentId: id,
+  //       },
+  //     });
+
+  //     if (rounds > 0) {
+  //       throw new ConflictException(
+  //         'Assignment cannot be deleted because rounds already exist',
+  //       );
+  //     }
+
+  //     await tx.patrolScheduleAssignment.delete({
+  //       where: {
+  //         id,
+  //       },
+  //     });
+
+  //     return {
+  //       message: 'Schedule assignment deleted successfully',
+  //     };
+  //   });
+  // }
+
   async remove(scheduleId: string, id: string, adminId: string) {
     return this.prisma.$transaction(async (tx) => {
       const assignment = await tx.patrolScheduleAssignment.findFirst({
@@ -369,23 +421,17 @@ export class PatrolScheduleAssignmentService {
               name: true,
             },
           },
+          _count: {
+            select: {
+              rounds: true,
+              patrols: true,
+            },
+          },
         },
       });
 
       if (!assignment) {
         throw new NotFoundException('Assignment not found');
-      }
-
-      const rounds = await tx.patrolRound.count({
-        where: {
-          assignmentId: id,
-        },
-      });
-
-      if (rounds > 0) {
-        throw new ConflictException(
-          'Assignment cannot be deleted because rounds already exist',
-        );
       }
 
       await tx.patrolScheduleAssignment.delete({
@@ -395,7 +441,16 @@ export class PatrolScheduleAssignmentService {
       });
 
       return {
-        message: 'Schedule assignment deleted successfully',
+        message: 'Assignment and related patrol data deleted successfully',
+        deletedAssignment: {
+          id: assignment.id,
+          user: assignment.user,
+          schedule: assignment.schedule,
+        },
+        deletedData: {
+          rounds: assignment._count.rounds,
+          patrols: assignment._count.patrols,
+        },
       };
     });
   }
